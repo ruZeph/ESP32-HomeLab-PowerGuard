@@ -1,0 +1,12 @@
+# Normalise all text files to LF in the repository and working tree, so that
+# Windows edits cannot reintroduce CRLF noise into the index.
+* text=auto eol=lf
+
+# Binary assets are never line-ending converted.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.bin binary
+*.elf binary
