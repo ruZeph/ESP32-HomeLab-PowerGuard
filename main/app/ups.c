@@ -49,10 +49,14 @@ typedef struct
        honestly instead of assuming the host is up. */
     bool hostKnownDown;
     TickType_t nextIdleHostCheckTick;
-    /* First wake attempt after mains returns. Wake-on-LAN cannot be sent until
-       the network is back, which after a long outage is later than the power
-       restore edge, so the attempt is retried rather than issued once. */
-    TickType_t wolRecoveryDeadlineTick;
+    /* Give-up deadline for actually sending the Wake-on-LAN packet while the
+       host is down and mains is back. It starts at the first attempt that had
+       a network to use, because a long outage brings the router up later than
+       the mains edge. */
+    TickType_t wolSendDeadlineTick;
+    /* Give-up deadline for the host to answer the health check after a wake
+       packet has been sent. */
+    TickType_t hostUpDeadlineTick;
     bool wolFailureReported;
 } ups_controller_t;
 
@@ -121,11 +125,21 @@ static void shutdown_timer_cb(TimerHandle_t timer)
     (void)timer;
 
     bool should_send = false;
+    TickType_t now = xTaskGetTickCount();
 
     portENTER_CRITICAL(&s_ups_lock);
     if (ups.controllerState == CONTROLLER_COUNTDOWN)
     {
         ups.controllerState = CONTROLLER_WAITING_FOR_HOST_DOWN;
+        /* Publish the new state and the fields the poll loop depends on in one
+           step, so the main task cannot observe WAITING_FOR_HOST_DOWN with a
+           still-zero confirm deadline. */
+        ups.shutdownRetriesSent = 0;
+        ups.nextShutdownRetryTick = now + pdMS_TO_TICKS(15000);
+        ups.shutdownConfirmDeadlineTick = now + pdMS_TO_TICKS(SHUTDOWN_CONFIRM_TIMEOUT_MS);
+        /* This path exists only because mains was lost, so the host should be
+           woken once the power situation allows it. */
+        ups.episodeNeedsWake = true;
         should_send = true;
     }
     portEXIT_CRITICAL(&s_ups_lock);
@@ -136,13 +150,6 @@ static void shutdown_timer_cb(TimerHandle_t timer)
         mqtt_publish_countdown("0");
         mqtt_publish_last_event("shutdown triggered");
         event_log_record(EVT_SHUTDOWN_TRIGGERED, 0);
-
-        ups.shutdownRetriesSent = 0;
-        ups.nextShutdownRetryTick = xTaskGetTickCount() + pdMS_TO_TICKS(15000);
-        ups.shutdownConfirmDeadlineTick = xTaskGetTickCount() + pdMS_TO_TICKS(SHUTDOWN_CONFIRM_TIMEOUT_MS);
-        /* This path exists only because mains was lost, so the host should be
-           woken once the power situation allows it. */
-        ups.episodeNeedsWake = true;
 
         shutdown_result_t result = shutdown_client_send();
         if (result == SHUTDOWN_REQUEST_FAILED)
@@ -243,18 +250,35 @@ void ups_cancel_countdown(void)
 void ups_force_shutdown(void)
 {
     bool should_send = false;
+    bool stop_timer = false;
+    TickType_t now = xTaskGetTickCount();
 
     portENTER_CRITICAL(&s_ups_lock);
     if (ups.controllerState == CONTROLLER_IDLE || ups.controllerState == CONTROLLER_COUNTDOWN)
     {
-        if (ups.controllerState == CONTROLLER_COUNTDOWN)
-        {
-            xTimerStop(ups.shutdownTimer, 0);
-        }
+        stop_timer = (ups.controllerState == CONTROLLER_COUNTDOWN);
         ups.controllerState = CONTROLLER_WAITING_FOR_HOST_DOWN;
+        ups.shutdownRetriesSent = 0;
+        ups.nextShutdownRetryTick = now + pdMS_TO_TICKS(15000);
+        ups.shutdownConfirmDeadlineTick = now + pdMS_TO_TICKS(SHUTDOWN_CONFIRM_TIMEOUT_MS);
+        /* A manual shutdown only implies a later wake if mains is already out,
+           because then this is really an outage being handled early. With mains
+           present the host must stay off. */
+        ups.episodeNeedsWake = (ups.powerState == POWER_LOST);
         should_send = true;
     }
     portEXIT_CRITICAL(&s_ups_lock);
+
+    if (stop_timer)
+    {
+        /* xTimerStop is a FreeRTOS call and must not run inside a critical
+           section. The state is already WAITING_FOR_HOST_DOWN, so a timer that
+           fires meanwhile will see the new state and do nothing. */
+        if (xTimerStop(ups.shutdownTimer, 0) != pdPASS)
+        {
+            ESP_LOGE(TAG, "Failed to stop shutdown timer");
+        }
+    }
 
     if (should_send)
     {
@@ -263,17 +287,9 @@ void ups_force_shutdown(void)
         mqtt_publish_last_event("manual shutdown triggered");
         event_log_record(EVT_SHUTDOWN_TRIGGERED, 1);
 
-        ups.shutdownRetriesSent = 0;
-        ups.nextShutdownRetryTick = xTaskGetTickCount() + pdMS_TO_TICKS(15000);
-        ups.shutdownConfirmDeadlineTick = xTaskGetTickCount() + pdMS_TO_TICKS(SHUTDOWN_CONFIRM_TIMEOUT_MS);
-        /* A manual shutdown only implies a later wake if mains is already out,
-           because then this is really an outage being handled early. With mains
-           present the host must stay off. */
-        ups.episodeNeedsWake = (ups.powerState == POWER_LOST);
-
         if (shutdown_client_send() == SHUTDOWN_REQUEST_FAILED)
         {
-            ESP_LOGE(TAG, "Manual Shutdown request was not delivered");
+            ESP_LOGE(TAG, "Manual Shutdown request failed");
             event_log_record(EVT_SHUTDOWN_FAILED, 1);
             /* Do not revert to IDLE here, let process_host_state handle it */
         }
@@ -293,6 +309,29 @@ static void send_wake_signal(void)
         return;
     }
 
+    /* The send budget starts at the first attempt that had a network to use,
+       not when mains returned, so a long outage cannot exhaust it while the
+       router is still coming up. */
+    TickType_t now = xTaskGetTickCount();
+    if (ups.wolSendDeadlineTick == 0)
+    {
+        ups.wolSendDeadlineTick = now + pdMS_TO_TICKS(WOL_RECOVERY_TIMEOUT_MS);
+    }
+    else if (now > ups.wolSendDeadlineTick)
+    {
+        ESP_LOGE(TAG, "Could not send Wake-on-LAN within %lu s, giving up",
+                 (unsigned long)(WOL_RECOVERY_TIMEOUT_MS / 1000));
+        portENTER_CRITICAL(&s_ups_lock);
+        ups.controllerState = CONTROLLER_IDLE;
+        portEXIT_CRITICAL(&s_ups_lock);
+        ups.wolSendDeadlineTick = 0;
+        ups.hostUpDeadlineTick = 0;
+        s_last_host_wait_log = NULL;
+        mqtt_publish_last_event("wake failed, host still down");
+        event_log_record(EVT_WOL_FAILED, 1);
+        return;
+    }
+
     if (wake_on_lan_send(g_ups_config.wake_mac) != ESP_OK)
     {
         ESP_LOGW(TAG, "Failed to send Wake-on-LAN packet, will retry");
@@ -305,15 +344,8 @@ static void send_wake_signal(void)
             ups.wolFailureReported = true;
         }
 
-        ups.nextWolRetryTick = xTaskGetTickCount() + pdMS_TO_TICKS(WOL_RETRY_INTERVAL_MS);
+        ups.nextWolRetryTick = now + pdMS_TO_TICKS(WOL_RETRY_INTERVAL_MS);
         return;
-    }
-
-    /* The recovery budget starts at the first attempt that had a network to
-       use, not when mains returned, so a long outage cannot exhaust it. */
-    if (ups.wolRecoveryDeadlineTick == 0)
-    {
-        ups.wolRecoveryDeadlineTick = xTaskGetTickCount() + pdMS_TO_TICKS(WOL_RECOVERY_TIMEOUT_MS);
     }
 
     portENTER_CRITICAL(&s_ups_lock);
@@ -322,8 +354,9 @@ static void send_wake_signal(void)
 
     ups.wolFailureReported = false;
     ups.wolRetriesSent = 1;
-    ups.nextWolRetryTick = xTaskGetTickCount() + pdMS_TO_TICKS(WOL_RETRY_INTERVAL_MS);
-    ups.wolRecoveryDeadlineTick = xTaskGetTickCount() + pdMS_TO_TICKS(HOST_UP_GIVE_UP_MS);
+    ups.nextWolRetryTick = now + pdMS_TO_TICKS(WOL_RETRY_INTERVAL_MS);
+    ups.wolSendDeadlineTick = 0;
+    ups.hostUpDeadlineTick = now + pdMS_TO_TICKS(HOST_UP_GIVE_UP_MS);
     schedule_next_host_check(HOST_CHECK_RETRY_INTERVAL_MS);
     s_last_host_wait_log = NULL;
     mqtt_publish_last_event("WOL sent");
@@ -352,11 +385,22 @@ static void schedule_next_host_check(uint32_t delay_ms)
     ups.nextHostCheckTick = xTaskGetTickCount() + pdMS_TO_TICKS(delay_ms);
 }
 
+/* hostKnownDown is read from the MQTT task in ups_publish_current_state(), so
+   update it under the same lock as the controller state. */
+static void set_host_known_down(bool down)
+{
+    portENTER_CRITICAL(&s_ups_lock);
+    ups.hostKnownDown = down;
+    portEXIT_CRITICAL(&s_ups_lock);
+}
+
 static void on_power_lost(void)
 {
     /* Any mains loss during an episode means the host must be woken once power
        is back, even if the episode started as a manual shutdown. */
+    portENTER_CRITICAL(&s_ups_lock);
     ups.episodeNeedsWake = true;
+    portEXIT_CRITICAL(&s_ups_lock);
 
     leds_set_power_state(POWER_LOST);
     start_countdown();
@@ -409,9 +453,11 @@ static void handle_power_change(power_state_t state)
 static void process_host_state(void)
 {
     controller_state_t state;
+    bool episodeNeedsWake;
 
     portENTER_CRITICAL(&s_ups_lock);
     state = ups.controllerState;
+    episodeNeedsWake = ups.episodeNeedsWake;
     portEXIT_CRITICAL(&s_ups_lock);
 
     if (state == CONTROLLER_WAITING_FOR_HOST_DOWN)
@@ -426,7 +472,7 @@ static void process_host_state(void)
 
         if (reachability == HOST_REACHABLE)
         {
-            ups.hostKnownDown = false;
+            set_host_known_down(false);
 
             if (power_sensor_read() == POWER_PRESENT)
             {
@@ -437,7 +483,7 @@ static void process_host_state(void)
                    host finished going down just after mains returned. */
                 if (xTaskGetTickCount() < ups.shutdownConfirmDeadlineTick)
                 {
-                    log_host_wait_state(ups.episodeNeedsWake
+                    log_host_wait_state(episodeNeedsWake
                                             ? "Power is back, waiting for the host to finish shutting down"
                                             : "Shutdown in progress, waiting for the host to go offline");
                     return;
@@ -492,14 +538,14 @@ static void process_host_state(void)
 
         ESP_LOGI(TAG, "Host shutdown confirmed");
         s_last_host_wait_log = NULL;
-        ups.hostKnownDown = true;
+        set_host_known_down(true);
         mqtt_publish_host_state("down");
         mqtt_publish_last_event("host shutdown confirmed");
         event_log_record(EVT_HOST_DOWN_CONFIRMED, 0);
 
         if (power_sensor_read() == POWER_PRESENT)
         {
-            if (ups.episodeNeedsWake)
+            if (episodeNeedsWake)
             {
                 /* Leave WAITING_FOR_HOST_DOWN before attempting the wake.
                    Otherwise a failed send keeps the controller here, and the
@@ -508,6 +554,8 @@ static void process_host_state(void)
                    30-event ring with duplicates. */
                 portENTER_CRITICAL(&s_ups_lock);
                 ups.controllerState = CONTROLLER_HOST_DOWN_WAITING_FOR_POWER;
+                ups.wolSendDeadlineTick = 0;
+                ups.hostUpDeadlineTick = 0;
                 portEXIT_CRITICAL(&s_ups_lock);
 
                 ESP_LOGI(TAG, "Power is back, sending Wake-on-LAN");
@@ -527,6 +575,8 @@ static void process_host_state(void)
 
         portENTER_CRITICAL(&s_ups_lock);
         ups.controllerState = CONTROLLER_HOST_DOWN_WAITING_FOR_POWER;
+        ups.wolSendDeadlineTick = 0;
+        ups.hostUpDeadlineTick = 0;
         portEXIT_CRITICAL(&s_ups_lock);
         log_host_wait_state("Host is off, waiting for power restoration before Wake-on-LAN");
         return;
@@ -545,24 +595,12 @@ static void process_host_state(void)
             return;
         }
 
-        TickType_t now = xTaskGetTickCount();
-        if (now < ups.nextWolRetryTick)
+        if (xTaskGetTickCount() < ups.nextWolRetryTick)
         {
             return;
         }
 
-        if (ups.wolRecoveryDeadlineTick != 0 && now > ups.wolRecoveryDeadlineTick)
-        {
-            ESP_LOGE(TAG, "Could not send Wake-on-LAN within %lu s, giving up",
-                     (unsigned long)(WOL_RECOVERY_TIMEOUT_MS / 1000));
-            portENTER_CRITICAL(&s_ups_lock);
-            ups.controllerState = CONTROLLER_IDLE;
-            portEXIT_CRITICAL(&s_ups_lock);
-            mqtt_publish_last_event("wake failed, host still down");
-            event_log_record(EVT_WOL_FAILED, 1);
-            return;
-        }
-
+        /* send_wake_signal() starts and enforces the send-deadline budget. */
         send_wake_signal();
         return;
     }
@@ -608,14 +646,15 @@ static void process_host_state(void)
                ever: that state is not idle, which blocks OTA, and nothing else
                moves it. */
             if (ups.wolRetriesSent >= MAX_WOL_RETRIES &&
-                now > ups.wolRecoveryDeadlineTick)
+                now > ups.hostUpDeadlineTick)
             {
                 ESP_LOGE(TAG, "Host did not come back within %lu s, returning to idle",
                          (unsigned long)(HOST_UP_GIVE_UP_MS / 1000));
                 portENTER_CRITICAL(&s_ups_lock);
                 ups.controllerState = CONTROLLER_IDLE;
+                ups.hostUpDeadlineTick = 0;
                 portEXIT_CRITICAL(&s_ups_lock);
-                ups.hostKnownDown = true;
+                set_host_known_down(true);
                 s_last_host_wait_log = NULL;
                 mqtt_publish_last_event("host did not come back");
                 event_log_record(EVT_WOL_FAILED, 2);
@@ -625,9 +664,10 @@ static void process_host_state(void)
 
         portENTER_CRITICAL(&s_ups_lock);
         ups.controllerState = CONTROLLER_IDLE;
+        ups.hostUpDeadlineTick = 0;
         portEXIT_CRITICAL(&s_ups_lock);
         s_last_host_wait_log = NULL;
-        ups.hostKnownDown = false;
+        set_host_known_down(false);
         ESP_LOGI(TAG, "Host is back online");
         mqtt_publish_host_state("up");
         mqtt_publish_countdown("idle");
@@ -653,17 +693,26 @@ static void process_startup_recovery(void)
 
     if (reachability == HOST_REACHABLE)
     {
+        portENTER_CRITICAL(&s_ups_lock);
         ups.startupRecoveryPending = false;
-        s_last_host_wait_log = NULL;
         ups.hostKnownDown = false;
+        portEXIT_CRITICAL(&s_ups_lock);
+        s_last_host_wait_log = NULL;
         ESP_LOGI(TAG, "Startup recovery check: host is already online");
         ups_publish_current_state();
         return;
     }
 
+    /* Enter the normal wake-retry state, so a failed send at boot is retried
+       like any other wake instead of being dropped in IDLE. */
+    portENTER_CRITICAL(&s_ups_lock);
     ups.startupRecoveryPending = false;
-    s_last_host_wait_log = NULL;
     ups.hostKnownDown = true;
+    ups.wolSendDeadlineTick = 0;
+    ups.hostUpDeadlineTick = 0;
+    ups.controllerState = CONTROLLER_HOST_DOWN_WAITING_FOR_POWER;
+    portEXIT_CRITICAL(&s_ups_lock);
+    s_last_host_wait_log = NULL;
     ESP_LOGI(TAG, "Startup recovery check: host is offline while power is present, sending Wake-on-LAN");
     send_wake_signal();
     ups_publish_current_state();
@@ -695,7 +744,7 @@ static void process_idle_host_check(void)
 
     if (shutdown_client_check_host_reachability() == HOST_REACHABLE)
     {
-        ups.hostKnownDown = false;
+        set_host_known_down(false);
         ESP_LOGI(TAG, "Host is back online");
         mqtt_publish_host_state("up");
         mqtt_publish_last_event("host back online");
@@ -705,22 +754,28 @@ static void process_idle_host_check(void)
 
 void ups_publish_current_state(void)
 {
-    if (ups.powerState == POWER_PRESENT)
+    /* Called from the MQTT task on connect, while the main loop and the timer
+       task may be updating the controller. Snapshot everything under one lock
+       so the published state is self-consistent. */
+    portENTER_CRITICAL(&s_ups_lock);
+    power_state_t powerState = ups.powerState;
+    controller_state_t ctrl = ups.controllerState;
+    bool startupRecoveryPending = ups.startupRecoveryPending;
+    bool hostKnownDown = ups.hostKnownDown;
+    portEXIT_CRITICAL(&s_ups_lock);
+
+    if (powerState == POWER_PRESENT)
     {
         mqtt_publish_power_state("online");
     }
-    else if (ups.powerState == POWER_LOST)
+    else if (powerState == POWER_LOST)
     {
         mqtt_publish_power_state("lost");
     }
 
-    portENTER_CRITICAL(&s_ups_lock);
-    controller_state_t ctrl = ups.controllerState;
-    portEXIT_CRITICAL(&s_ups_lock);
-
-    if (ctrl == CONTROLLER_IDLE && !ups.startupRecoveryPending)
+    if (ctrl == CONTROLLER_IDLE && !startupRecoveryPending)
     {
-        mqtt_publish_host_state(ups.hostKnownDown ? "down" : "up");
+        mqtt_publish_host_state(hostKnownDown ? "down" : "up");
         mqtt_publish_countdown("idle");
     }
     else if (ctrl == CONTROLLER_HOST_DOWN_WAITING_FOR_POWER || ctrl == CONTROLLER_WAITING_FOR_HOST_UP)
@@ -780,7 +835,8 @@ void ups_init(void)
     ups.episodeNeedsWake = false;
     ups.hostKnownDown = false;
     ups.nextIdleHostCheckTick = 0;
-    ups.wolRecoveryDeadlineTick = 0;
+    ups.wolSendDeadlineTick = 0;
+    ups.hostUpDeadlineTick = 0;
     ups.wolFailureReported = false;
 
     ups.shutdownTimer = xTimerCreate(

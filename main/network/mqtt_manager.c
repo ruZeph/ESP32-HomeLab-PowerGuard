@@ -7,6 +7,8 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "mqtt_client.h"
 
 #include "event_log.h"
@@ -34,6 +36,10 @@
 static esp_mqtt_client_handle_t s_client = NULL;
 
 static char s_device_id[20];
+
+/* Serialises mqtt_publish_event_log(), which shares one static buffer and can
+   be called from the MQTT task, the main task and the FreeRTOS timer task. */
+static SemaphoreHandle_t s_event_log_publish_lock = NULL;
 
 static void build_device_id(void)
 {
@@ -343,6 +349,9 @@ void mqtt_manager_init(void)
 {
     build_device_id();
 
+    s_event_log_publish_lock = xSemaphoreCreateMutex();
+    configASSERT(s_event_log_publish_lock != NULL);
+
     char uri[64];
     snprintf(uri, sizeof(uri), "%s:%lu",
              g_ups_config.mqtt_broker_url,
@@ -397,6 +406,17 @@ void mqtt_publish_last_event(const char *text)
 
 void mqtt_publish_event_log(void)
 {
+    if (s_event_log_publish_lock == NULL)
+    {
+        return;
+    }
+
+    if (xSemaphoreTake(s_event_log_publish_lock, pdMS_TO_TICKS(200)) != pdTRUE)
+    {
+        ESP_LOGW(TAG, "Event log publish: mutex timeout, skipped");
+        return;
+    }
+
     /* Sized for the worst case of 30 events each carrying an optional "x" and
        a 26-character "ts": about 2.4 KB. At 2048 the tail of the array would
        silently not fit and events would be dropped from the payload. */
@@ -407,6 +427,8 @@ void mqtt_publish_event_log(void)
         publish(TOPIC_EVENT_LOG, log_buf, 1, 1);
         ESP_LOGI(TAG, "Event log published (%d bytes)", len);
     }
+
+    xSemaphoreGive(s_event_log_publish_lock);
 }
 
 void mqtt_publish_powercut_count(void)
