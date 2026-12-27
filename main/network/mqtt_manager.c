@@ -7,6 +7,7 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_netif.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "mqtt_client.h"
@@ -14,6 +15,7 @@
 #include "event_log.h"
 #include "ups.h"
 #include "wake_on_lan.h"
+#include "wifi_manager.h"
 
 #define TAG "MQTT"
 
@@ -41,6 +43,17 @@ static char s_device_id[20];
    be called from the MQTT task, the main task and the FreeRTOS timer task. */
 static SemaphoreHandle_t s_event_log_publish_lock = NULL;
 
+/* Set once the client has been started, so the IP event handler and the
+   already-connected check in mqtt_manager_init() cannot start it twice. */
+static bool s_client_started = false;
+
+/* True between MQTT_EVENT_CONNECTED and MQTT_EVENT_DISCONNECTED. Used to drop
+   QoS 0 publishes while offline: esp-mqtt does not queue them and logs a
+   warning for every one, which would spam the log every second a countdown
+   runs before the connection is up. QoS 1 messages are still handed over so
+   the client's outbox resends them after a reconnect. */
+static bool s_connected = false;
+
 static void build_device_id(void)
 {
     uint8_t mac[6];
@@ -53,6 +66,11 @@ static void build_device_id(void)
 static void publish(const char *topic, const char *data, int qos, int retain)
 {
     if (s_client == NULL)
+    {
+        return;
+    }
+
+    if (qos == 0 && !s_connected)
     {
         return;
     }
@@ -308,6 +326,7 @@ static void mqtt_event_handler(void *handler_args,
     {
     case MQTT_EVENT_CONNECTED:
         ESP_LOGI(TAG, "Connected to MQTT broker");
+        s_connected = true;
 
         publish(TOPIC_AVAILABILITY, "online", 1, 1);
 
@@ -324,6 +343,7 @@ static void mqtt_event_handler(void *handler_args,
 
     case MQTT_EVENT_DISCONNECTED:
         ESP_LOGW(TAG, "Disconnected from MQTT broker");
+        s_connected = false;
         break;
 
     case MQTT_EVENT_SUBSCRIBED:
@@ -340,6 +360,41 @@ static void mqtt_event_handler(void *handler_args,
 
     default:
         break;
+    }
+}
+
+/* Starts the MQTT client the first time Wi-Fi has an IP. Starting it earlier
+   only produces "Host is unreachable" transport errors, because there is no
+   route to the broker yet, and then a 10 s reconnect wait before the first
+   real attempt. esp-mqtt retries by itself after that, so one start is enough. */
+static void start_client_once(void)
+{
+    if (s_client == NULL || s_client_started)
+    {
+        return;
+    }
+
+    if (esp_mqtt_client_start(s_client) != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Failed to start MQTT client");
+        return;
+    }
+
+    s_client_started = true;
+    ESP_LOGI(TAG, "MQTT client started");
+}
+
+static void mqtt_ip_event_handler(void *arg,
+                                  esp_event_base_t base,
+                                  int32_t event_id,
+                                  void *event_data)
+{
+    (void)arg;
+    (void)event_data;
+
+    if (base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP)
+    {
+        start_client_once();
     }
 }
 
@@ -380,8 +435,25 @@ void mqtt_manager_init(void)
     esp_mqtt_client_register_event(s_client, ESP_EVENT_ANY_ID,
                                    mqtt_event_handler, NULL);
 
-    esp_mqtt_client_start(s_client);
-    ESP_LOGI(TAG, "MQTT client starting, broker=%s", uri);
+    /* Wait for an IP before starting: on boot Wi-Fi is still associating and
+       an early connect attempt fails with "Host is unreachable". Start now
+       only if Wi-Fi happened to come up while this function was running. */
+    esp_err_t err = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                               mqtt_ip_event_handler, NULL);
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Failed to register IP event handler: %s; starting MQTT now",
+                 esp_err_to_name(err));
+        start_client_once();
+    }
+    else if (wifi_manager_is_connected())
+    {
+        start_client_once();
+    }
+    else
+    {
+        ESP_LOGI(TAG, "MQTT client waiting for Wi-Fi, broker=%s", uri);
+    }
 }
 
 void mqtt_publish_power_state(const char *state)
