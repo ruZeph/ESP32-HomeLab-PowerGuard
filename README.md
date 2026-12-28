@@ -38,6 +38,58 @@ Voltage divider from the mains-backed USB `+5V` rail (outputs ~`3.0 V` at `5.0 V
 
 Both LED cathodes return to common GND.
 
+## Build it yourself
+
+### Parts
+
+- ESP32 dev board (4 MB flash, e.g. ESP32-D0WD-V3 / DevKit v1)
+- `6 cm × 8 cm` perfboard (and pin headers if you want the ESP32 removable)
+- Resistors (1/4 W, 1–5%): `1× 10 kΩ`, `1× 15 kΩ`, `1× 1 kΩ`, `2× 220 Ω`
+- LEDs: `1×` green, `1×` red
+- Hookup wire
+- Mains-backed 5 V USB adapter + spare USB cable for sensing (cut end: red = `+5V`, black = `GND`)
+- Separate UPS-backed 5 V USB supply to power the ESP32 itself
+- *(Optional)* `100 nF–1 µF` capacitor from `GPIO34` to `GND` for extra noise filtering
+
+### Tools
+
+- Soldering iron, solder, flux, wire strippers/cutters
+- Multimeter with continuity, Ω, and DC V modes
+- USB data cable for the first flash
+
+### Verification tests
+
+Run these in order before trusting the board on your server:
+
+1. **Unpowered continuity & shorts** (ESP32 and mains USB both unplugged):
+   - USB `GND` (black) ↔ ESP32 `GND`: `< 1 Ω` (beep)
+   - Green and red LED cathodes ↔ ESP32 `GND`: `< 1 Ω` (beep)
+   - `GPIO34` / divider node ↔ LED legs, `3V3`, `VIN`: `OL`
+
+2. **Unpowered resistor divider** (Ω mode, ±1–5%):
+   - Divider node ↔ ESP32 `GND`: `~15 kΩ`
+   - `GPIO34` ↔ divider node: `~1 kΩ`
+   - `GPIO34` ↔ ESP32 `GND`: `~16 kΩ`
+   - Divider node ↔ USB `+5V` (red): `~10 kΩ`
+   - Hold probes on `GPIO34 ↔ ESP32 GND` and wiggle wires/LEDs — the reading should not jump or flash `OL`.
+
+3. **Powered DC voltage** (ESP32 powered, black probe fixed on ESP32 `GND`, DC V 20 V range):
+
+   | Red probe point | Mains USB unplugged | Mains USB plugged in |
+   |---|---|---|
+   | USB `+5V` (red wire pad) | `0 V` | `~5.0 V` |
+   | Divider node (3-resistor junction) | `0 V` (`< 0.1 V`) | `~3.0 V` (`2.88–3.12 V`) |
+   | `GPIO34` pin | `0 V` (`< 0.1 V`) | `~3.0 V` (`2.88–3.12 V`) |
+
+   Wiggle wires and press lightly on the LEDs while holding the probe on `GPIO34` — voltage should stay steady.
+
+4. **Live firmware tests** (after flashing):
+   - Boot logs only `ESP_BOOTED` (no fake `POWER_RESTORED` or `POWER_LOST`).
+   - Mains USB plugged in → steady green LED, `powerguard/power_state = online`.
+   - Mains USB unplugged → one `POWER_LOST`, steady red LED, `power_state = lost`, `countdown` ticking down once per second (wiggle LEDs/wires to confirm no toggling).
+   - Mains USB plugged back in → `POWER_RESTORED` + `SHUTDOWN_CANCELLED`, steady green LED, `power_state = online`.
+   - Optional MQTT/OTA checks: `clear_log` (clears `event_log`, keeps `total_powercuts`), `cancel_shutdown`, `GET /ota/status`, and a test `POST /ota` confirming `running_partition` alternates between `ota_0` and `ota_1`.
+
 ## Configuration
 
 Copy/create `main/config/config.c` (gitignored, matching `main/config/config.h`):
