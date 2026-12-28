@@ -191,9 +191,12 @@ int event_log_format_json(char *buf, int buf_size)
     }
 
     int result;
-    if (buf_size < 3 || s_count == 0)
+    /* Need room for the prefix {"events":[ plus the closing ]} and a NUL.
+       Anything smaller cannot hold even an empty list, and letting the
+       prefix write continue truncated used to make pos exceed buf_size. */
+    if (buf_size < 16 || s_count == 0)
     {
-        if (buf_size >= 14)
+        if (s_count == 0 && buf_size >= 14)
         {
             snprintf(buf, buf_size, "{\"events\":[]}");
             result = 13;

@@ -206,17 +206,14 @@ static void start_countdown(void)
 
     ups.countdownStartTick = xTaskGetTickCount();
 
-    ESP_LOGW(TAG, "Power LOST");
     ESP_LOGW(TAG, "Shutdown countdown started (%lu s)",
              (unsigned long)g_ups_config.shutdown_delay_seconds);
 
     char secs[12];
     snprintf(secs, sizeof(secs), "%lu",
              (unsigned long)g_ups_config.shutdown_delay_seconds);
-    mqtt_publish_power_state("lost");
     mqtt_publish_countdown(secs);
     mqtt_publish_last_event("power lost, countdown started");
-    event_log_record(EVT_POWER_LOST, 0);
 }
 
 void ups_cancel_countdown(void)
@@ -403,6 +400,12 @@ static void on_power_lost(void)
     portEXIT_CRITICAL(&s_ups_lock);
 
     leds_set_power_state(POWER_LOST);
+    ESP_LOGW(TAG, "Power LOST");
+    /* Record and publish the edge here, not in start_countdown(): the
+       countdown only starts from IDLE, so a power loss while another state
+       was in progress used to go unreported. */
+    mqtt_publish_power_state("lost");
+    event_log_record(EVT_POWER_LOST, 0);
     start_countdown();
 }
 
@@ -623,9 +626,14 @@ static void process_host_state(void)
                      (unsigned long)(ups.wolRetriesSent + 1),
                      (unsigned long)MAX_WOL_RETRIES);
             event_log_record(EVT_WOL_RETRY, ups.wolRetriesSent + 1);
-            if (wake_on_lan_send(g_ups_config.wake_mac) == ESP_OK)
+            /* Count the attempt even when the send fails. Otherwise a failing
+               send never reaches MAX_WOL_RETRIES and the give-up condition
+               below could never fire, keeping the state machine parked in
+               WAITING_FOR_HOST_UP for ever. */
+            ups.wolRetriesSent++;
+            if (wake_on_lan_send(g_ups_config.wake_mac) != ESP_OK)
             {
-                ups.wolRetriesSent++;
+                ESP_LOGW(TAG, "WOL retry send failed");
             }
             ups.nextWolRetryTick = now + pdMS_TO_TICKS(WOL_RETRY_INTERVAL_MS);
         }
@@ -858,8 +866,25 @@ void ups_update(void)
 
     if (currentState != ups.powerState)
     {
-        ups.powerState = currentState;
-        handle_power_change(currentState);
+        if (ups.powerState == POWER_UNKNOWN)
+        {
+            /* First sample after boot: adopt it without treating it as an
+               edge, so booting with mains present no longer records a bogus
+               POWER_RESTORED event. Booting with mains already lost still
+               starts the shutdown countdown, but is not a new power-cut. */
+            ups.powerState = currentState;
+            leds_set_power_state(currentState);
+            if (currentState == POWER_LOST)
+            {
+                mqtt_publish_power_state("lost");
+                start_countdown();
+            }
+        }
+        else
+        {
+            ups.powerState = currentState;
+            handle_power_change(currentState);
+        }
     }
 
     /* Publish the live countdown, but only when the remaining second changes.
