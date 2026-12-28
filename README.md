@@ -35,7 +35,7 @@ IDLE → COUNTDOWN → WAITING_FOR_HOST_DOWN → HOST_DOWN_WAITING_FOR_POWER →
 1. **First boot sample** is adopted silently (sets LEDs and state without emitting a fake `POWER_RESTORED` or `POWER_LOST`). If mains is already lost at boot, the shutdown countdown still starts (without incrementing `total_powercuts`).
 2. **Power lost:** sets red LED, publishes `power_state = lost`, records `POWER_LOST` (increments `total_powercuts`), and starts the countdown if in `IDLE`.
 3. **Power restored during countdown:** sets green LED, cancels the timer, records `POWER_RESTORED` and `SHUTDOWN_CANCELLED`.
-4. **Countdown expires:** POSTs `<shutdown_url>`, then polls `<healthcheck_url>` until the host stops returning HTTP `2xx`.
+4. **Countdown expires:** POSTs `<shutdown_url>`, then polls `<healthcheck_url>` until the host stops answering. `2xx` means the host is still up (shutdown not confirmed yet) and `503` means it is actively shutting down; in both cases the controller keeps waiting and only confirms the shutdown when the endpoint stops responding.
 5. **Power restored after confirmed shutdown:** waits for Wi-Fi, sends Wake-on-LAN, and polls `<healthcheck_url>` until the host returns `2xx`.
 
 ### Timing constants (`ups.c`)
@@ -203,7 +203,7 @@ const ups_config_t g_ups_config = {
 ## Host API & Wake-on-LAN
 
 - **Shutdown (`POST <shutdown_url>`):** sends `Authorization: Bearer <token>`, `5 s` HTTP timeout. Expects `2xx` (e.g. `202 Accepted`). Connection drops/timeouts after sending (`FETCH_HEADER`, `READ_TIMEOUT`, `CONNECTION_CLOSED`, `INCOMPLETE_DATA`) are logged as unconfirmed rather than failed, and the health check decides the outcome.
-- **Health check (`GET <healthcheck_url>`):** no auth header, `health_check_timeout_ms` timeout. Only HTTP `2xx` counts as `HOST_REACHABLE`; `4xx`/`5xx` is treated as unhealthy. `ESP_ERR_HTTP_CONNECT` and `ESP_ERR_HTTP_FETCH_HEADER` are treated as expected shutdown/boot.
+- **Health check (`GET <healthcheck_url>`):** no auth header, `health_check_timeout_ms` timeout. HTTP `2xx` counts as `HOST_REACHABLE`; `503` counts as `HOST_SHUTTING_DOWN` — the host is still up (the shutdown server reports it is shutting down), so the controller does not confirm the shutdown or send Wake-on-LAN yet, it just waits for the host to stop answering; any other `4xx`/`5xx` is treated as unhealthy. `ESP_ERR_HTTP_CONNECT` and `ESP_ERR_HTTP_FETCH_HEADER` are treated as expected shutdown/boot.
 - **Wake-on-LAN (`wake_on_lan.c`):** native 102-byte magic packet (`6× 0xFF` + `16× MAC`) sent via UDP broadcast to `255.255.255.255:9`. Enable WOL in BIOS/UEFI and OS/NIC settings, and allow LAN UDP port 9 broadcast.
 
 ## Build & flash

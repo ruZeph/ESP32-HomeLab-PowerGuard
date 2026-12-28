@@ -7,6 +7,11 @@
 typedef enum
 {
     HOST_REACHABLE,
+    /* The health endpoint answered 503 because the host is in the middle of
+       shutting down. The host is still up, so this must not be treated as
+       "offline": confirming the shutdown here would send Wake-on-LAN while
+       the host is still running. */
+    HOST_SHUTTING_DOWN,
     HOST_UNREACHABLE_EXPECTED,
     HOST_UNREACHABLE_ERROR
 } host_reachability_t;

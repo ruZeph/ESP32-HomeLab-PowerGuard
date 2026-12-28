@@ -145,6 +145,17 @@ host_reachability_t shutdown_client_check_host_reachability(void)
         return HOST_REACHABLE;
     }
 
+    /* The shutdown server answers 503 while its shutdown flow is running. The
+       host is still up in that state, so treat it as a distinct "shutting
+       down" result instead of "offline", which would otherwise confirm the
+       shutdown too early and trigger Wake-on-LAN while the host is still
+       running. */
+    if (status == 503)
+    {
+        ESP_LOGI(TAG, "Health check responded 503, host is shutting down");
+        return HOST_SHUTTING_DOWN;
+    }
+
     /* The service answered but says it is not healthy, which is not the same
        as the host being up. Treating any response as "reachable" leaves a
        failing health endpoint looking like a healthy host forever. */

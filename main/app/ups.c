@@ -41,6 +41,10 @@ typedef struct
     uint32_t shutdownRetriesSent;
     TickType_t nextShutdownRetryTick;
     TickType_t shutdownConfirmDeadlineTick;
+    /* Tick at which the health endpoint first reported 503 (host shutting
+       down). 0 when none has been seen in the current episode. The confirm
+       window for a shutting-down host starts here, not at the request time. */
+    TickType_t shuttingDownSinceTick;
     bool startupRecoveryPending;
     /* True when this episode began with, or saw, a mains loss. A manual
        shutdown with mains present must not wake the host afterwards. */
@@ -137,6 +141,7 @@ static void shutdown_timer_cb(TimerHandle_t timer)
         ups.shutdownRetriesSent = 0;
         ups.nextShutdownRetryTick = now + pdMS_TO_TICKS(15000);
         ups.shutdownConfirmDeadlineTick = now + pdMS_TO_TICKS(SHUTDOWN_CONFIRM_TIMEOUT_MS);
+        ups.shuttingDownSinceTick = 0;
         /* This path exists only because mains was lost, so the host should be
            woken once the power situation allows it. */
         ups.episodeNeedsWake = true;
@@ -258,6 +263,7 @@ void ups_force_shutdown(void)
         ups.shutdownRetriesSent = 0;
         ups.nextShutdownRetryTick = now + pdMS_TO_TICKS(15000);
         ups.shutdownConfirmDeadlineTick = now + pdMS_TO_TICKS(SHUTDOWN_CONFIRM_TIMEOUT_MS);
+        ups.shuttingDownSinceTick = 0;
         /* A manual shutdown only implies a later wake if mains is already out,
            because then this is really an outage being handled early. With mains
            present the host must stay off. */
@@ -472,6 +478,45 @@ static void process_host_state(void)
 
         host_reachability_t reachability = shutdown_client_check_host_reachability();
         schedule_next_host_check(HOST_CHECK_RETRY_INTERVAL_MS);
+
+        if (reachability == HOST_SHUTTING_DOWN)
+        {
+            /* 503 from the health endpoint: the shutdown server has started
+               shutting the host down and the host is still up. A shutdown is
+               already in progress, so do not retry the request and do not
+               confirm the shutdown yet - confirming here would send
+               Wake-on-LAN while the host is still running if mains returns. */
+            set_host_known_down(false);
+
+            TickType_t now = xTaskGetTickCount();
+            /* The window starts when the host reports that it is shutting
+               down, not when the request was sent: with mains lost the
+               request-time deadline does not bound the retry loop, so it may
+               already have passed while the host was still answering 200.
+               Using it here would abandon an episode whose shutdown has just
+               begun. */
+            if (ups.shuttingDownSinceTick == 0)
+            {
+                ups.shuttingDownSinceTick = now;
+            }
+
+            if ((TickType_t)(now - ups.shuttingDownSinceTick) <
+                pdMS_TO_TICKS(SHUTDOWN_CONFIRM_TIMEOUT_MS))
+            {
+                log_host_wait_state("Host is shutting down, waiting for it to go offline");
+                return;
+            }
+
+            ESP_LOGE(TAG, "Host still shutting down %lu s after the shutdown started, giving up",
+                     (unsigned long)(SHUTDOWN_CONFIRM_TIMEOUT_MS / 1000));
+            portENTER_CRITICAL(&s_ups_lock);
+            ups.controllerState = CONTROLLER_IDLE;
+            portEXIT_CRITICAL(&s_ups_lock);
+            s_last_host_wait_log = NULL;
+            mqtt_publish_last_event("shutdown did not take effect");
+            event_log_record(EVT_SHUTDOWN_FAILED, 3);
+            return;
+        }
 
         if (reachability == HOST_REACHABLE)
         {
@@ -711,6 +756,23 @@ static void process_startup_recovery(void)
         return;
     }
 
+    if (reachability == HOST_SHUTTING_DOWN)
+    {
+        /* The host is already shutting down (for example a shutdown requested
+           before the controller rebooted). Do not send Wake-on-LAN; leave the
+           host to finish powering off and let the idle probe report when it
+           comes back. */
+        portENTER_CRITICAL(&s_ups_lock);
+        ups.startupRecoveryPending = false;
+        ups.hostKnownDown = true;
+        portEXIT_CRITICAL(&s_ups_lock);
+        s_last_host_wait_log = NULL;
+        ESP_LOGI(TAG, "Startup recovery check: host is shutting down, not sending Wake-on-LAN");
+        ups.nextIdleHostCheckTick = xTaskGetTickCount() + pdMS_TO_TICKS(IDLE_HOST_CHECK_INTERVAL_MS);
+        ups_publish_current_state();
+        return;
+    }
+
     /* Enter the normal wake-retry state, so a failed send at boot is retried
        like any other wake instead of being dropped in IDLE. */
     portENTER_CRITICAL(&s_ups_lock);
@@ -840,6 +902,7 @@ void ups_init(void)
     ups.countdownStartTick = 0;
     ups.startupRecoveryPending = true;
     ups.shutdownConfirmDeadlineTick = 0;
+    ups.shuttingDownSinceTick = 0;
     ups.episodeNeedsWake = false;
     ups.hostKnownDown = false;
     ups.nextIdleHostCheckTick = 0;
